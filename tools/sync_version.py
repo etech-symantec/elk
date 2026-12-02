@@ -38,6 +38,39 @@ def replace_one(text, regex, repl, label):
     return result
 
 
+def repair_report_db_mode(s):
+    """Recover the duplicated suffix from the initial DB-mode report edit."""
+    if '# ---------------------------------------------------------------- DB storage mode (read-only)' not in s:
+        return s
+    start = s.index('report_db_modes() {')
+    a = s.index('    summary=""', start)
+    tail = r"\t' read -r mode count; do"
+    b = s.index(tail, a)
+    marker = '# ---------------------------------------------------------------- es\nif want es; then'
+    # The damaged copy expands a shell dollar-quote into the entire report
+    # suffix. Remove that duplicate only, retaining the original report body.
+    expected = "    summary=\"\"\n    while IFS=$'" + tail
+    if not s.startswith(expected, a):
+        if s.count(marker) != 1 or 'HTML_TAIL' not in s[a:b] or 'exit 0' not in s[a:b]:
+            raise ValueError('Unexpected report DB-mode corruption; refuse to guess')
+        s = s[:a] + expected + s[b+len(tail):]
+    old = '  section "Elasticsearch 상태"\n  if (( HAVE_JQ )) && es_up; then'
+    new = '  section "Elasticsearch 상태"\n  report_db_modes\n  if (( HAVE_JQ )) && es_up; then'
+    if old in s:
+        s = s.replace(old, new, 1)
+    meaning = "  [/클러스터 상태/,'Elasticsearch 클러스터가 정상적으로 샤드를 운영 중인지 확인합니다. green이 정상입니다.'],"
+    extra = (
+        r"  [/DB 종류 \(설치 설정\)/,'설치 환경 파일의 ES_INDEX_MODE 값입니다. 실제 인덱스 저장 방식과 다를 수 있습니다.']," + '\n'
+        + r"  [/DB 종류 \(인덱스 템플릿\)/,'인덱스 템플릿에 직접 지정된 신규 인덱스 저장 방식입니다. 기존 인덱스는 자동 변환되지 않습니다.']," + '\n'
+        + r"  [/DB 종류 \(/,'실제 로그 인덱스의 index.mode를 유형별로 집계합니다. 기존 및 신규 저장 방식이 혼재할 수 있습니다.']," + '\n'
+    )
+    if extra not in s:
+        s = s.replace(meaning, extra + meaning, 1)
+    if s.count(marker) != 1 or s.count('  report_db_modes\n') != 1:
+        raise ValueError('Report DB-mode integration must occur exactly once')
+    return s
+
+
 def sync_version(check=False):
     ver = VERSION.read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
@@ -51,6 +84,7 @@ def sync_version(check=False):
                 s = replace_one(s, r'^# ELK Auto Installer v[0-9.]+$', f'# ELK Auto Installer v{ver}', 'installer comment')
             s = replace_one(s, r'^ELK_AUTO_VERSION="[^"]*"$', f'ELK_AUTO_VERSION="{ver}"', name+' version')
             if name == 'elk-report.sh':
+                s = repair_report_db_mode(s)
                 s = replace_one(s, r'^ELK_AUTO_BUILD="\$\{ELK_AUTO_BUILD:-[^}]*\}"$', f'ELK_AUTO_BUILD="${{ELK_AUTO_BUILD:-{BUILD}}}"', 'report build')
             return s
         dirty += changed_text(path,update,check)
