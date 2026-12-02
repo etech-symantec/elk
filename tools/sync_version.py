@@ -116,9 +116,13 @@ def sync_version(check=False):
     dirty += changed_text(wizard,sync_wizard,check)
     if wizard == ROOT / 'assets/wizard-engine.js':
         for page in ('config-wizard.html', 'patch.html', 'inspect.html'):
-            dirty += changed_text(ROOT/page, lambda t: re.sub(
-                r'(<div class="brand">ELK Oneclick Installer <small>v)[0-9.]+(</small></div>)',
-                lambda m: m.group(1)+ver+m.group(2), t), check)
+            def sync_page(t):
+                t = re.sub(r'(<div class="brand">ELK Oneclick Installer <small>v)[0-9.]+(</small></div>)',
+                           lambda m: m.group(1)+ver+m.group(2), t)
+                # The browser must load the matching release script, not a cached older engine.
+                return re.sub(r'(src="assets/(?:wizard-engine|db-mode-review)\.js)(?:\?[^"]*)?"',
+                              lambda m: m.group(1)+'?v='+ver+'"', t)
+            dirty += changed_text(ROOT/page, sync_page, check)
     print(f'OneClick canonical VERSION: {ver}; Wizard build: {wizard_build}')
     if dirty:
         print(('OUT OF SYNC:' if check else 'SYNCED:')+' '+', '.join(dirty))
