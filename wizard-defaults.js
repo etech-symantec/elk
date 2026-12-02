@@ -50,7 +50,7 @@ window.ELK_DEFAULTS = {
     BACKUP_DIR: "/root/.elk-auto-installer/backups",          // Backup Dir
 
     // ───── 고급 설정 3단계 · Elasticsearch 기본 ─────
-    ES_INDEX_MODE: "logsdb_columnar",                          // Elasticsearch DB 종류 (필수) [standard | logsdb | logsdb_columnar]
+    ES_INDEX_MODE: "logsdb_columnar",                          // Elasticsearch DB 종류 [standard | logsdb | logsdb_columnar]
     ES_CLUSTER_NAME: "elk-cluster",                           // Es Cluster Name
     ES_NODE_NAME: "elk01",                                    // Es Node Name
     ES_NETWORK_HOST: "0.0.0.0",                               // Elasticsearch Listen 주소
