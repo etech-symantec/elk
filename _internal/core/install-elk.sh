@@ -357,6 +357,8 @@ fi
 
 : "${INDEX_PREFIX:=network-log}"
 : "${INDEX_MODE:=daily}"
+# Older elk.env files do not declare a storage mode; retain their original behavior.
+: "${ES_INDEX_MODE:=standard}"
 : "${INDEX_DATE_PATTERN:=YYYY.MM.dd}"
 : "${INDEX_TEMPLATE_NAME:=${INDEX_PREFIX}-template}"
 : "${INDEX_TEMPLATE_PATTERNS:=}"
@@ -960,6 +962,12 @@ validate_env() {
   fi
 
   case "$INDEX_MODE" in daily|rollover|plain) ;; *) die "INDEX_MODE은 daily/rollover/plain 중 하나여야 합니다." ;; esac
+  case "$ES_INDEX_MODE" in standard|logsdb|logsdb_columnar) ;; *) die "ES_INDEX_MODE은 standard/logsdb/logsdb_columnar 중 하나여야 합니다." ;; esac
+  if istrue "$INSTALL_ELASTICSEARCH" && [[ "$ES_INDEX_MODE" == "logsdb_columnar" && -n "$ELASTIC_VERSION" ]]; then
+    if dpkg --compare-versions "$ELASTIC_VERSION" lt 9.5.0; then
+      die "LogsDB Columnar는 Elasticsearch 9.5.0 이상이 필요합니다. ELASTIC_VERSION=$ELASTIC_VERSION / ES_INDEX_MODE=$ES_INDEX_MODE"
+    fi
+  fi
   case "$ES_HEAP_MODE" in auto|fixed) ;; *) die "ES_HEAP_MODE은 auto 또는 fixed여야 합니다." ;; esac
 for _d in ES_CA_DAYS ES_CERT_DAYS NGINX_TLS_DAYS; do [[ "${!_d}" =~ ^[0-9]+$ && "${!_d}" -ge 1 && "${!_d}" -le 36500 ]] || die "$_d 는 1~36500 사이의 일수여야 합니다. (예: 7300 = 20년) 현재: ${!_d}"; done
 (( ES_CERT_DAYS <= ES_CA_DAYS )) || die "ES_CERT_DAYS(${ES_CERT_DAYS})는 ES_CA_DAYS(${ES_CA_DAYS})보다 길 수 없습니다."
@@ -1180,6 +1188,7 @@ if [[ "$RUN_MODE" == "--validate" || "$RUN_MODE" == "validate" ]]; then
   Cluster / Node     : $ES_CLUSTER_NAME / $ES_NODE_NAME
   Elasticsearch data: $ES_PATH_DATA
   Index mode         : $INDEX_MODE
+  DB storage mode    : $ES_INDEX_MODE
   Index match        : $INDEX_MATCH_PATTERN
   Template patterns  : $INDEX_TEMPLATE_PATTERNS
   Logstash profile   : $LOGSTASH_PROFILE
@@ -1879,6 +1888,13 @@ create_ilm_policy() {
 }
 
 create_index_template() {
+  if [[ "$ES_INDEX_MODE" == "logsdb_columnar" ]]; then
+    local running_version
+    running_version="$(es_curl GET / | jq -r '.version.number // empty')"
+    [[ -n "$running_version" ]] || die "Elasticsearch 실행 버전을 확인할 수 없습니다 (LogsDB Columnar)."
+    dpkg --compare-versions "$running_version" ge 9.5.0 || die "LogsDB Columnar는 Elasticsearch 9.5.0 이상이 필요합니다. 현재: $running_version"
+    warn "LogsDB Columnar 선택: Elasticsearch 9.5에서는 Technical Preview입니다. 매핑/라이선스/검색 호환성을 검증하세요."
+  fi
   local lifecycle='{}'
   if [[ "$INDEX_MODE" == "daily" ]]; then
     lifecycle="$(jq -n --arg p "$ILM_POLICY_NAME" '{"index.lifecycle.name":$p}')"
@@ -1897,6 +1913,7 @@ create_index_template() {
   body="$(jq -n \
     --argjson patterns "$(csv_to_json_array "$INDEX_TEMPLATE_PATTERNS")" \
     --argjson priority "$INDEX_TEMPLATE_PRIORITY" \
+    --arg dbmode "$ES_INDEX_MODE" \
     --arg shards "$INDEX_NUMBER_OF_SHARDS" \
     --arg replicas "$INDEX_NUMBER_OF_REPLICAS" \
     --arg refresh "$INDEX_REFRESH_INTERVAL" \
@@ -1908,6 +1925,7 @@ create_index_template() {
       priority:$priority,
       template:{
         settings:({
+          "index.mode":$dbmode,
           "number_of_shards":$shards,
           "number_of_replicas":$replicas,
           "refresh_interval":$refresh,
@@ -1918,8 +1936,8 @@ create_index_template() {
       _meta:{managed_by:"elk-auto-installer"}
     }')"
   resp="$(es_curl PUT "/_index_template/${INDEX_TEMPLATE_NAME}" "$body")"
-  [[ "$(echo "$resp" | jq -r '.acknowledged // false')" == "true" ]] || die "Index Template 생성 실패: $resp"
-  log "Index Template 적용: $INDEX_TEMPLATE_NAME"
+  [[ "$(echo "$resp" | jq -r '.acknowledged // false')" == "true" ]] || die "Index Template 생성 실패 (ES_INDEX_MODE=$ES_INDEX_MODE): $resp"
+  log "Index Template 적용: $INDEX_TEMPLATE_NAME (DB storage mode: $ES_INDEX_MODE)"
 
   if [[ "$INDEX_MODE" == "rollover" ]]; then
     local initial="${ILM_ROLLOVER_ALIAS}-${ILM_ROLLOVER_PATTERN}"
@@ -3126,6 +3144,7 @@ cat <<RESULT
  Kibana Login          : $(istrue "$KIBANA_LOGIN_ENABLED" && echo "사용(로그인 필요)" || echo "비활성(읽기 전용 익명 접속)")
  Kibana URL            : $(istrue "$INSTALL_NGINX" && echo "https://${server_ip}:${NGINX_HTTPS_PORT}" || echo "http://${server_ip}:${KIBANA_SERVER_PORT}")
  Index Mode            : ${INDEX_MODE}
+ DB Storage Mode       : ${ES_INDEX_MODE}
  Index Prefix          : ${INDEX_PREFIX}
  Index Template        : ${INDEX_TEMPLATE_NAME}
  Index Patterns        : ${INDEX_TEMPLATE_PATTERNS}

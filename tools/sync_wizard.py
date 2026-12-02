@@ -156,7 +156,111 @@ def stamp(text):
     return BUILD_RE.sub(lambda m: m.group(1) + name + m.group(3), text)
 
 
+
+# Register the storage-mode field in the generated engine's canonical DATA schema.
+# This is deliberately independent of INDEX_MODE (daily/rollover/plain).
+DB_MODE_UI = r'''
+/* ELK-DB-MODE-BEGIN */
+(function(){
+'use strict';
+if(typeof DATA==='undefined'||typeof VM==='undefined'||typeof values==='undefined'||typeof renderMain!=='function')return;
+const key='ES_INDEX_MODE';
+const choices={standard:'Standard',logsdb:'LogsDB',logsdb_columnar:'LogsDB Columnar'};
+if(!VM[key])return;
+const getMode=()=>Object.prototype.hasOwnProperty.call(choices,values[key])?values[key]:VM[key].default;
+function addDbMode(){
+ if(typeof mode==='undefined'||typeof step==='undefined'||!['simple','advanced'].includes(mode)||step!==1||(typeof query!=='undefined'&&query))return;
+ if(document.querySelector('.field[data-card="'+key+'"]')||document.getElementById('elkDbModeBox'))return;
+ const main=document.getElementById('main');
+ const panel=document.getElementById('specpanel');
+ if(!main)return;
+ const box=document.createElement('section');
+ box.id='elkDbModeBox';
+ box.className='field';
+ box.style.cssText='margin:12px 0;padding:14px;border:1px solid var(--line,#85919d);border-radius:10px';
+ const label=document.createElement('label');
+ label.htmlFor='elkDbModeSelect';label.textContent='Elasticsearch DB 종류';label.style.fontWeight='700';
+ const select=document.createElement('select');
+ select.id='elkDbModeSelect';select.style.cssText='display:block;width:100%;margin:8px 0';
+ for(const [value,name] of Object.entries(choices)){
+   const opt=document.createElement('option');opt.value=value;opt.textContent=name+(value==='logsdb_columnar'?' (신규 기본값)':'');select.appendChild(opt);
+ }
+ select.value=getMode();
+ const desc=document.createElement('div');desc.style.cssText='font-size:12px;line-height:1.6';
+ function update(){
+   const selected=getMode();
+   desc.textContent='현재 선택: '+choices[selected]+' (index.mode='+selected+'). '+({
+     standard:'기존 방식. 검색 및 매핑 호환성 중심.',
+     logsdb:'로그 저장·압축 최적화.',
+     logsdb_columnar:'컬럼 기반 로그 저장. Elasticsearch 9.5 이상 (9.5 Technical Preview); 기존 인덱스는 변경하지 않습니다.'
+   })[selected];
+ }
+ select.addEventListener('change',()=>{values[key]=select.value;renderMain();});
+ box.append(label,select,desc);update();
+ if(panel)panel.insertAdjacentElement('afterend',box);else main.prepend(box);
+}
+const previous=renderMain;
+renderMain=function(){const result=previous.apply(this,arguments);addDbMode();return result;};
+if(typeof applyLegacyEnv==='function'){
+ const oldImport=applyLegacyEnv;
+ applyLegacyEnv=function(o){
+   const result=oldImport.apply(this,arguments);
+   // A configuration exported before this feature used Standard.
+   if(o&&typeof o==='object'&&!Object.prototype.hasOwnProperty.call(o,key))values[key]='standard';
+   return result;
+ };
+}
+if(typeof validationErrors==='function'){
+ const beforeValidation=validationErrors;
+ validationErrors=function(){
+   const errors=beforeValidation.apply(this,arguments);
+   if(String(values.INSTALL_ELASTICSEARCH)!=='false'&&getMode()==='logsdb_columnar'){
+     const m=String(values.ELASTIC_VERSION||'').match(/^(\d+)\.(\d+)/);
+     if(m&&(Number(m[1])<9||(Number(m[1])===9&&Number(m[2])<5)))errors.push('LogsDB Columnar는 Elasticsearch 9.5.0 이상이 필요합니다. DB 종류 또는 버전을 변경하세요.');
+   }
+   return errors;
+ };
+}
+renderMain();
+})();
+/* ELK-DB-MODE-END */
+'''
+
+
+def sync_db_mode(text):
+    j, k = find_obj(text, 'const DATA=')
+    data = json.loads(text[j:k])
+    key = 'ES_INDEX_MODE'
+    meta = next((v for v in data['vars'] if v['key'] == key), None)
+    if meta is None:
+        pos = next(i for i, v in enumerate(data['vars']) if v['key'] == 'INDEX_MODE')
+        old = data['vars'][pos]
+        meta = {'key': key, 'default': 'logsdb_columnar', 'label': 'Elasticsearch DB 종류',
+                'help': 'Standard(기존 방식) / LogsDB(로그 최적화) / LogsDB Columnar(신규 기본값, 9.5 이상, 9.5 Technical Preview). 새 인덱스에만 적용됩니다.',
+                'section': old.get('section', 'Index'), 'secret': False,
+                'select': ['standard', 'logsdb', 'logsdb_columnar']}
+        data['vars'].insert(pos + 1, meta)
+    # All native steps which offer daily/rollover/plain should also expose storage mode.
+    def add_to_groups(node):
+        if isinstance(node, dict):
+            for name, value in node.items():
+                if name == 'vars' and isinstance(value, list) and 'INDEX_MODE' in value and key not in value:
+                    value.insert(value.index('INDEX_MODE') + 1, key)
+                else:
+                    add_to_groups(value)
+        elif isinstance(node, list):
+            for item in node:
+                add_to_groups(item)
+    add_to_groups(data)
+    text = text[:j] + dumps(data) + text[k:]
+    if WIZ.suffix == '.js':
+        text = re.sub(r'\n?/\* ELK-DB-MODE-BEGIN \*/.*?/\* ELK-DB-MODE-END \*/\n?', '\n', text, flags=re.S)
+        text = text.rstrip() + '\n' + DB_MODE_UI.strip() + '\n'
+    return text
+
+
 def build(text):
+    text = sync_db_mode(text)
     # Wizard's bundled field defaults must agree with wizard-defaults.js.
     # Otherwise a disabled Cloud section can still export API_ENABLED=true.
     for key in ('PROXYSG_CLOUD_API_ENABLED', 'PROXYSG_CLOUD_API_INSECURE'):

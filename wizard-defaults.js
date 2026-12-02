@@ -315,6 +315,7 @@ window.ELK_DEFAULTS = {
 
     // ───── 고급 설정 21단계 · 인덱스 / ILM ─────
     INDEX_PREFIX: "network-log",                              // Index Prefix
+    ES_INDEX_MODE: "logsdb_columnar",                          // Elasticsearch DB 종류 [standard | logsdb | logsdb_columnar]
     INDEX_MODE: "daily",                                      // Index Mode  [daily | rollover | plain]
     INDEX_DATE_PATTERN: "YYYY.MM.dd",                         // Index Date Pattern
     INDEX_TEMPLATE_NAME: "proxy-index-template",              // Index Template Name
