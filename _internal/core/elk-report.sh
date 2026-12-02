@@ -701,7 +701,7 @@ report_db_modes() {
     return
   fi
   if [[ "$template_name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-    template_json="$(es "/_index_template/${template_name}?flat_settings=true" || true)"
+    template_json="$(es "/_index_template/${template_name}" || true)"
     if jq -e 'type=="object" and (.index_templates|type=="array") and (.index_templates|length>0)' >/dev/null 2>&1 <<<"$template_json"; then
       template_mode="$(jq -r '.index_templates[0].index_template.template.settings // {} | .["index.mode"] // .index.mode // empty' <<<"$template_json")"
       if [[ -n "$template_mode" ]]; then
@@ -728,7 +728,7 @@ report_db_modes() {
       row info "DB 종류 ($nm)" "인덱스 접두어 확인 필요"; continue
     fi
     target="$pfx,$pfx-*"
-    settings="$(es "/${target}/_settings?include_defaults=true&flat_settings=true&allow_no_indices=true&ignore_unavailable=true&expand_wildcards=open,closed&filter_path=*.settings.index.mode,*.defaults.index.mode" || true)"
+    settings="$(es "/${target}/_settings/index.mode?include_defaults=true&flat_settings=true&allow_no_indices=true&ignore_unavailable=true&expand_wildcards=open,closed" || true)"
     if ! jq -e 'type=="object" and (has("error")|not) and all(.[]; type=="object")' >/dev/null 2>&1 <<<"$settings"; then
       row info "DB 종류 ($nm)" "조회 실패 (${target})"; continue
     fi
