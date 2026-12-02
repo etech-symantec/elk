@@ -167,37 +167,45 @@ if(typeof DATA==='undefined'||typeof VM==='undefined'||typeof values==='undefine
 const key='ES_INDEX_MODE';
 const choices={standard:'Standard',logsdb:'LogsDB',logsdb_columnar:'LogsDB Columnar'};
 if(!VM[key])return;
-const getMode=()=>Object.prototype.hasOwnProperty.call(choices,values[key])?values[key]:VM[key].default;
+const getMode=()=>String(values[key]??'');
 function addDbMode(){
- if(typeof mode==='undefined'||typeof step==='undefined'||!['simple','advanced'].includes(mode)||step!==1||(typeof query!=='undefined'&&query))return;
- if(document.querySelector('.field[data-card="'+key+'"]')||document.getElementById('elkDbModeBox'))return;
- const main=document.getElementById('main');
- const panel=document.getElementById('specpanel');
- if(!main)return;
+ if(typeof mode==='undefined'||!['simple','advanced'].includes(mode))return;
+ // The schema renders the normal Elasticsearch field. Never inject it on the OS/spec page.
+ const native=document.querySelector('.field[data-card="'+key+'"]');
+ if(native){
+   const control=native.querySelector('select,input');
+   if(control){control.required=true;control.setAttribute('aria-required','true');}
+   return;
+ }
+ if((typeof query!=='undefined'&&query)||document.getElementById('elkDbModeBox'))return;
+ // Some quick-mode layouts only render a fixed subset of the schema.
+ // Use an actual Elasticsearch basic setting as the anchor, not a step number.
+ const anchor=['ES_CLUSTER_NAME','ES_NETWORK_HOST','ES_HTTP_PORT','ES_PATH_DATA','ES_NODE_NAME']
+   .map(k=>document.querySelector('.field[data-card="'+k+'"]')).find(Boolean);
+ if(!anchor)return;
  const box=document.createElement('section');
- box.id='elkDbModeBox';
- box.className='field';
- box.style.cssText='margin:12px 0;padding:14px;border:1px solid var(--line,#85919d);border-radius:10px';
+ box.id='elkDbModeBox';box.className='field';
+ box.style.cssText='padding:14px;border:1px solid var(--line,#85919d);border-radius:10px';
  const label=document.createElement('label');
- label.htmlFor='elkDbModeSelect';label.textContent='Elasticsearch DB 종류';label.style.fontWeight='700';
+ label.htmlFor='elkDbModeSelect';label.textContent='Elasticsearch DB 종류 (필수)';label.style.fontWeight='700';
  const select=document.createElement('select');
- select.id='elkDbModeSelect';select.style.cssText='display:block;width:100%;margin:8px 0';
+ select.id='elkDbModeSelect';select.required=true;select.setAttribute('aria-required','true');
+ select.style.cssText='display:block;width:100%;margin:8px 0';
+ const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='DB 종류 선택';placeholder.disabled=true;select.appendChild(placeholder);
  for(const [value,name] of Object.entries(choices)){
    const opt=document.createElement('option');opt.value=value;opt.textContent=name+(value==='logsdb_columnar'?' (신규 기본값)':'');select.appendChild(opt);
  }
- select.value=getMode();
+ select.value=Object.prototype.hasOwnProperty.call(choices,getMode())?getMode():'';
  const desc=document.createElement('div');desc.style.cssText='font-size:12px;line-height:1.6';
- function update(){
-   const selected=getMode();
-   desc.textContent='현재 선택: '+choices[selected]+' (index.mode='+selected+'). '+({
+ const selected=getMode();
+ desc.textContent=Object.prototype.hasOwnProperty.call(choices,selected)?
+   '현재 선택: '+choices[selected]+' (index.mode='+selected+'). '+({
      standard:'기존 방식. 검색 및 매핑 호환성 중심.',
      logsdb:'로그 저장·압축 최적화.',
      logsdb_columnar:'컬럼 기반 로그 저장. Elasticsearch 9.5 이상 (9.5 Technical Preview); 기존 인덱스는 변경하지 않습니다.'
-   })[selected];
- }
+   })[selected]:'DB 종류를 선택하세요.';
  select.addEventListener('change',()=>{values[key]=select.value;renderMain();});
- box.append(label,select,desc);update();
- if(panel)panel.insertAdjacentElement('afterend',box);else main.prepend(box);
+ box.append(label,select,desc);anchor.insertAdjacentElement('beforebegin',box);
 }
 const previous=renderMain;
 renderMain=function(){const result=previous.apply(this,arguments);addDbMode();return result;};
@@ -214,6 +222,7 @@ if(typeof validationErrors==='function'){
  const beforeValidation=validationErrors;
  validationErrors=function(){
    const errors=beforeValidation.apply(this,arguments);
+   if(String(values.INSTALL_ELASTICSEARCH)!=='false'&&!Object.prototype.hasOwnProperty.call(choices,getMode()))errors.push('Elasticsearch DB 종류는 필수 항목입니다. Standard, LogsDB, LogsDB Columnar 중 하나를 선택하세요.');
    if(String(values.INSTALL_ELASTICSEARCH)!=='false'&&getMode()==='logsdb_columnar'){
      const m=String(values.ELASTIC_VERSION||'').match(/^(\d+)\.(\d+)/);
      if(m&&(Number(m[1])<9||(Number(m[1])===9&&Number(m[2])<5)))errors.push('LogsDB Columnar는 Elasticsearch 9.5.0 이상이 필요합니다. DB 종류 또는 버전을 변경하세요.');
@@ -240,18 +249,45 @@ def sync_db_mode(text):
                 'section': old.get('section', 'Index'), 'secret': False,
                 'select': ['standard', 'logsdb', 'logsdb_columnar']}
         data['vars'].insert(pos + 1, meta)
-    # All native steps which offer daily/rollover/plain should also expose storage mode.
-    def add_to_groups(node):
+    # Make this a native required Elasticsearch basic setting, not an Index/ILM setting.
+    es_meta = next(v for v in data['vars'] if v['key'] == 'ES_CLUSTER_NAME')
+    meta.update(label='Elasticsearch DB 종류 (필수)', section=es_meta.get('section', 'Elasticsearch'),
+                required=True, default='logsdb_columnar')
+    data['vars'].remove(meta)
+    data['vars'].insert(data['vars'].index(es_meta), meta)
+    def remove_old_locations(node):
         if isinstance(node, dict):
             for name, value in node.items():
-                if name == 'vars' and isinstance(value, list) and 'INDEX_MODE' in value and key not in value:
-                    value.insert(value.index('INDEX_MODE') + 1, key)
+                if name == 'vars' and isinstance(value, list) and key in value:
+                    value[:] = [item for item in value if item != key]
                 else:
-                    add_to_groups(value)
+                    remove_old_locations(value)
         elif isinstance(node, list):
             for item in node:
-                add_to_groups(item)
-    add_to_groups(data)
+                remove_old_locations(item)
+    remove_old_locations(data)
+    # Locate Elasticsearch pages from their own settings rather than fixed step numbers.
+    anchors = ('ES_CLUSTER_NAME', 'ES_NETWORK_HOST', 'ES_HTTP_PORT', 'ES_PATH_DATA', 'ES_NODE_NAME')
+    def place_in_steps(node):
+        if isinstance(node, dict):
+            fields = node.get('vars')
+            if isinstance(fields, list) and not node.get('kind'):
+                title = str(node.get('title', '')).lower()
+                if 'elasticsearch' in title and any(a in fields for a in anchors):
+                    fields.insert(min(fields.index(a) for a in anchors if a in fields), key)
+                    return
+            for name, value in node.items():
+                if name != 'vars':
+                    place_in_steps(value)
+        elif isinstance(node, list):
+            for item in node:
+                place_in_steps(item)
+    # Advanced and quick/simple groups both live in DATA; avoid unrelated patch/inspection schemas.
+    for name, group in data.items():
+        if name not in ('vars', 'patch', 'inspect'):
+            place_in_steps(group)
+    if not any(key in step.get('vars', []) for step in data['advanced']):
+        raise SystemExit('Elasticsearch basic step not found for required ES_INDEX_MODE')
     text = text[:j] + dumps(data) + text[k:]
     if WIZ.suffix == '.js':
         text = re.sub(r'\n?/\* ELK-DB-MODE-BEGIN \*/.*?/\* ELK-DB-MODE-END \*/\n?', '\n', text, flags=re.S)
