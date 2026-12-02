@@ -98,7 +98,48 @@ function New-RemoteMonitorScript {
   param([string]$LogPath, [string]$UnitName, [string]$ColorMode = 'never', [string]$LibGzB64 = '')
   if ($LibGzB64) { $pre = 'eval "$(echo ' + $LibGzB64 + ' | base64 -d | gunzip -c)"; ELK_COLOR=' + $ColorMode + '; elk_color_init; ' }
   else { $pre = 'elk_paint_stream() { cat; }; ' }
-  return $pre + 'LOG=' + "'$LogPath'" + '; UNIT=' + "'$UnitName'" + '; touch "$LOG"; tail -n +1 -F "$LOG" > >(elk_paint_stream) & TPID=$!; while :; do STATE=$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null || echo unknown); SUB=$(systemctl show -p SubState --value "$UNIT" 2>/dev/null || echo unknown); if [ "$STATE" = failed ] || [ "$SUB" = exited ] || [ "$STATE" = inactive ] || [ "$STATE" = unknown ]; then break; fi; sleep 2; done; kill "$TPID" 2>/dev/null || true; wait "$TPID" 2>/dev/null || true; sleep 1; RC=$(systemctl show -p ExecMainStatus --value "$UNIT" 2>/dev/null || echo 1); echo; echo "[REMOTE] state=$STATE/$SUB exit=$RC"; exit ${RC:-1}'
+  $body = @'
+; touch "$LOG" || exit 75
+tail -n +1 -F -s 0.2 "$LOG" > >(elk_paint_stream) & TPID=$!
+trap 'kill "$TPID" 2>/dev/null || true; wait "$TPID" 2>/dev/null || true' EXIT
+WAITING=0
+while :; do
+  INFO=$(systemctl show "$UNIT" -p LoadState -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p ExecMainStartTimestampMonotonic -p ExecMainExitTimestampMonotonic 2>/dev/null) || INFO=""
+  prop() { printf '%s\n' "$INFO" | sed -n "s/^$1=//p"; }
+  STATE=$(prop ActiveState); SUB=$(prop SubState); RESULT=$(prop Result)
+  CODE=$(prop ExecMainCode); RC=$(prop ExecMainStatus); START=$(prop ExecMainStartTimestampMonotonic); END=$(prop ExecMainExitTimestampMonotonic)
+  if [ "$STATE" = failed ] || { [ -n "$RESULT" ] && [ "$RESULT" != success ]; }; then
+    sleep 1
+    echo "[REMOTE] state=$STATE/$SUB result=$RESULT code=$CODE exit=$RC"
+    case "$RC" in ''|0|*[!0-9]*) exit 1;; *) exit "$RC";; esac
+  fi
+  if [ "$STATE" = active ] && [ "$SUB" = exited ]; then
+    # Successful oneshot completion must be from a process that actually ran.
+    if [ "$RESULT" = success ] && [ "$CODE" = 1 ] && [ "$RC" = 0 ] &&
+       [[ "$START" =~ ^[1-9][0-9]*$ ]] && [[ "$END" =~ ^[1-9][0-9]*$ ]] && (( END >= START )); then
+      for i in 1 2 3 4 5; do
+        if grep -qx 'ELK_INSTALL_VERIFIED=1' "$LOG"; then
+          sleep 1; echo "[REMOTE] state=$STATE/$SUB result=$RESULT exit=0 verified=1"; exit 0
+        fi
+        sleep 1
+      done
+      echo "[REMOTE] FAILED: completion marker missing. Use a newly generated installer and inspect logs."
+      exit 1
+    fi
+    echo "[REMOTE] FAILED: process exit not verified: state=$STATE/$SUB result=$RESULT code=$CODE exit=$RC"
+    exit 1
+  fi
+  case "$STATE" in
+    activating|deactivating|active|reloading) WAITING=0;;
+    *) WAITING=$((WAITING+2)); if (( WAITING >= 60 )); then
+         echo "[REMOTE] UNKNOWN: no completed installation job ($STATE/$SUB). Check systemctl and logs."
+         exit 75
+       fi;;
+  esac
+  sleep 2
+done
+'@
+  return $pre + 'LOG=' + "'$LogPath'" + '; UNIT=' + "'$UnitName'" + $body
 }
 # <<< elk-ps-color (end)
 
@@ -474,7 +515,7 @@ try {
     Write-Host
     Write-ElkStep '[2/3] Starting detached install job on Ubuntu...'
     if ($SudoPassword) { Write-Host '      SSH/sudo passwords: automatic' } else { Write-Host '      sudo password may be requested.' }
-    $inner = "systemctl stop $Unit 2>/dev/null || true; systemctl reset-failed $Unit 2>/dev/null || true; rm -f $ConsoleLog; install -o root -g root -m 600 /dev/null $ConsoleLog; systemd-run --unit=elk-oneclick-install --description='ELK One-Click Installer' --property=Type=oneshot --property=RemainAfterExit=yes --property=TimeoutStartSec=infinity --property=StandardOutput=append:$ConsoleLog --property=StandardError=append:$ConsoleLog --no-block /bin/bash '$RemoteFile' --local-install"
+    $inner = "set -e; systemctl stop $Unit 2>/dev/null || true; systemctl reset-failed $Unit 2>/dev/null || true; rm -f $ConsoleLog; install -o root -g root -m 600 /dev/null $ConsoleLog; systemd-run --unit=elk-oneclick-install --description='ELK One-Click Installer' --property=Type=oneshot --property=RemainAfterExit=yes --property=TimeoutStartSec=infinity --property=StandardOutput=append:$ConsoleLog --property=StandardError=append:$ConsoleLog --no-block /bin/bash '$RemoteFile' --local-install"
     $rc = Invoke-SshRoot $sshExe $Common $Port $Target $inner $SudoPassword
     if ($rc -eq 255) {
       Write-Warning 'SSH disconnected while starting the job. The detached job may still be running. Use run-remote-deploy.cmd --status.'
@@ -502,7 +543,11 @@ try {
   }
   if ($rc -eq 255) {
     Write-Warning 'Monitoring SSH disconnected. The Ubuntu install may still be running. Run run-remote-deploy.cmd --status later.'
-    exit 0
+    exit 255
+  }
+  if ($rc -eq 75) {
+    Write-Elk 'WARN' 'Installation status is unknown; no success confirmed. Run run-remote-deploy.cmd --status and inspect systemd logs.'
+    exit 75
   }
   Write-ElkBanner 'fail' ("ELK installation finished with an error. Remote exit code: {0}" -f $rc) @('Logs:', ('  ' + $ConsoleLog), '  /var/log/elk-auto-install.log', '  /var/log/elk-post-install-check.log', 'Next: read the last lines above, fix the cause and run the same installer again (re-running is safe).')
   exit $rc

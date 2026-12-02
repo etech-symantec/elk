@@ -469,7 +469,11 @@ trap '_ELK_ERR_LINE="$LINENO"; _ELK_ERR_CMD="$BASH_COMMAND"; _ELK_ERR_FN="${FUNC
 _elk_on_exit() {
   local rc="$1" why=""
   trap - EXIT ERR
-  if (( rc != 0 && ELK_DONE == 0 )); then
+  if (( rc == 0 && ELK_DONE == 0 )) && [[ "$RUN_MODE" != --validate && "$RUN_MODE" != validate ]]; then
+    rc=1
+    _ELK_LAST_ERROR="설치 완료 검증에 도달하지 않은 채 설치 프로세스가 종료되었습니다."
+  fi
+  if (( rc != 0 )); then
     why="$_ELK_LAST_ERROR"
     if [[ -z "$why" ]]; then
       local fn="${_ELK_ERR_FN//$'\n'/ }"; fn="${fn//$'\t'/ }"; fn="${fn// / ← }"; fn="${fn% ← main}"; [[ "$fn" == "main" ]] && fn=""
@@ -770,8 +774,11 @@ wait_for_http_code() {
     # are not printed as scary curl messages; a short progress line is logged instead.
     if [[ -n "$cacert" && -f "$cacert" ]]; then
       code="$(curl -s --connect-timeout 3 --max-time 5 --cacert "$cacert" -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+    elif [[ "$url" == https://* && -n "$cacert" ]]; then
+      # Wait for the CA file instead of bypassing certificate verification.
+      code=000
     else
-      code="$(curl -s --connect-timeout 3 --max-time 5 -k -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+      code="$(curl -s --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
     fi
     if [[ "$code" =~ ^(${expected_re})$ ]]; then return 0; fi
     if (( elapsed > 0 && elapsed % 15 == 0 )); then
@@ -828,12 +835,46 @@ es_http_code() {
   curl "${args[@]}" || true
 }
 
+es_tls_diagnostics() {
+  warn "Elasticsearch TLS/연결 진단: UTC $(date -u '+%F %T UTC')"
+  timedatectl status >&2 || true
+  if [[ -f "$ES_CA" ]]; then
+    log "Elasticsearch CA 유효기간:"
+    openssl x509 -in "$ES_CA" -noout -subject -issuer -dates >&2 || true
+  fi
+  if [[ "$ES_LOCAL_URL" == https://* ]]; then
+    local endpoint="${ES_LOCAL_URL#https://}"; endpoint="${endpoint%%/*}"
+    log "Elasticsearch가 실제 제공하는 서버 인증서 유효기간 (진단용):"
+    timeout 8 openssl s_client -connect "$endpoint" -servername localhost </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates >&2 || true
+  fi
+}
+require_es_auth_transport() {
+  local output rc=0
+  local args=(-sS --noproxy '*' --connect-timeout 3 --max-time 10 -o /dev/null -w '%{http_code}' "$ES_LOCAL_URL/_security/_authenticate")
+  if [[ "$ES_LOCAL_URL" == https://* ]]; then
+    [[ -f "$ES_CA" ]] || die "Elasticsearch CA 인증서 없음: $ES_CA"
+    args+=(--cacert "$ES_CA")
+  fi
+  output="$(curl "${args[@]}" 2>&1)" || rc=$?
+  if (( rc != 0 )) || [[ ! "$output" =~ ^(200|401)$ ]]; then
+    es_tls_diagnostics
+    if (( rc == 60 )); then
+      die "Elasticsearch TLS 인증서 검증 실패 (curl 60): $output. 서버 UTC 및 인증서 Not Before/Not After 확인. 비밀번호 재설정하지 않습니다."
+    fi
+    die "Elasticsearch 인증 API 연결 실패 (curl=$rc, 결과=$output). 비밀번호 재설정하지 않습니다."
+  fi
+}
 es_auth_ok() {
   local pw="$1" code
   if ! istrue "$ES_SECURITY_ENABLED"; then return 0; fi
-  local args=(-sS -o /dev/null -w '%{http_code}' -u "${ELASTIC_USERNAME}:${pw}" "${ES_LOCAL_URL}/_security/_authenticate")
+  local args=(-sS --noproxy '*' --connect-timeout 3 --max-time 10 -o /dev/null -w '%{http_code}' -u "${ELASTIC_USERNAME}:${pw}" "${ES_LOCAL_URL}/_security/_authenticate")
   if [[ "$ES_LOCAL_URL" == https://* && -f "$ES_CA" ]]; then args+=( --cacert "$ES_CA" ); fi
-  code="$(curl "${args[@]}" || true)"
+  local rc=0
+  code="$(curl "${args[@]}")" || rc=$?
+  if (( rc != 0 )) || [[ ! "$code" =~ ^(200|401)$ ]]; then
+    es_tls_diagnostics
+    die "elastic 인증 API 통신 실패 (curl=$rc HTTP=${code:-000}). 비밀번호 오류로 간주하지 않습니다."
+  fi
   [[ "$code" == "200" ]]
 }
 
@@ -1266,9 +1307,28 @@ if [[ -n "$TIMEZONE" ]]; then
   log "Timezone 설정: $TIMEZONE"
   timedatectl set-timezone "$TIMEZONE"
 fi
-if istrue "$ENABLE_NTP"; then
-  timedatectl set-ntp true || true
-fi
+# NTP activation alone does not guarantee the wall clock is synchronized.
+# Wait before HTTPS/APT and Elasticsearch postinst can generate certificates.
+ensure_clock_synchronized() {
+  local elapsed=0 max_wait=120 synced
+  if ! istrue "$ENABLE_NTP"; then
+    warn "NTP 자동 동기화 비활성: 서버 UTC 시각을 수동 확인하세요. $(date -u '+%F %T UTC')"
+    return 0
+  fi
+  timedatectl set-ntp true || warn "NTP 활성화 요청 실패: 기존 시간 동기화 서비스 상태를 확인합니다."
+  while (( elapsed < max_wait )); do
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+    if [[ "$synced" == yes ]]; then
+      log "NTP 시간 동기화 완료: $(date -u '+%F %T UTC')"
+      return 0
+    fi
+    if (( elapsed % 15 == 0 )); then log "NTP 동기화 대기: ${elapsed}/${max_wait}초 · UTC $(date -u '+%F %T')"; fi
+    sleep 3; elapsed=$((elapsed+3))
+  done
+  timedatectl status >&2 || true
+  die "NTP 시간 동기화 미완료: 인증서 생성 전 설치 중단. NTP 서버/UDP 123/VM 호스트 시간을 확인하세요. 폐쇄망은 내부 NTP 또는 정확한 수동 시간 설정 후 ENABLE_NTP=false를 사용하세요."
+}
+ensure_clock_synchronized
 
 log "커널/메모리 설정 적용"
 cat >/etc/sysctl.d/99-elk.conf <<SYSCTL
@@ -1325,7 +1385,7 @@ fi
 
 overall_progress 5 "Ubuntu 기본환경 및 필수 패키지 준비"
 log "필수 패키지 설치"
-apt_update_safe "Ubuntu/Elastic 저장소 패키지 목록 갱신"
+apt_update_safe "Ubuntu/Elastic 저장소 패키지 목록 갱신" || die "APT 목록 갱신 실패"
 apt_install_progress "필수 패키지" ca-certificates curl wget gnupg apt-transport-https jq openssl rsync netcat-openbsd lsof unzip xz-utils zstd bzip2 coreutils util-linux logrotate cron python3
 
 # ----------------------------- Elastic APT repo -----------------------------
@@ -1335,7 +1395,7 @@ wget -qO - "$APT_GPG_KEY_URL" | gpg --dearmor --yes -o /usr/share/keyrings/elast
 cat >/etc/apt/sources.list.d/elastic-${ELASTIC_MAJOR}.list <<REPO
 deb [signed-by=/usr/share/keyrings/elasticsearch-keyring.gpg] ${APT_REPOSITORY_URL}/${ELASTIC_MAJOR}/apt stable main
 REPO
-apt_update_safe "Ubuntu/Elastic 저장소 패키지 목록 갱신"
+apt_update_safe "Ubuntu/Elastic 저장소 패키지 목록 갱신" || die "Elastic APT 목록 갱신 실패"
 
 normalize_elastic_pkg_version() {
   # Debian package versions may include an epoch/revision.
@@ -1368,9 +1428,23 @@ resolve_elastic_pkg_version() {
   return 1
 }
 
+package_is_installed() {
+  local status
+  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" || return 1
+  [[ "$status" =~ ^(install|hold)\ ok\ installed$ ]]
+}
+verify_package_installed() {
+  local pkg="$1"
+  package_is_installed "$pkg" || die "$pkg 패키지 정상 설치 상태 아님: $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+  log "패키지 설치 검증 완료: $pkg $(dpkg-query -W -f='${Version}' "$pkg")"
+}
 install_pkg() {
   local pkg="$1" installed="" resolved="" installed_upstream=""
-  installed="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
+  if package_is_installed "$pkg"; then
+    installed="$(dpkg-query -W -f='${Version}' "$pkg")"
+  else
+    log "$pkg 미설치/불완전 설치 상태 — APT 설치 진행"
+  fi
 
   if [[ -n "$ELASTIC_VERSION" ]]; then
     resolved="$(resolve_elastic_pkg_version "$pkg" "$ELASTIC_VERSION" || true)"
@@ -1403,14 +1477,16 @@ install_pkg() {
 
     # IMPORTANT: apt-get receives the exact Debian package version returned by
     # apt-cache madison, not the upstream-only version.
-    apt_install_progress "$pkg ${ELASTIC_VERSION}" "${pkg}=${resolved}"
+    apt_install_progress "$pkg ${ELASTIC_VERSION}" "${pkg}=${resolved}" || die "$pkg APT 설치 실패"
+    verify_package_installed "$pkg"
   else
     if [[ -n "$installed" ]]; then
       log "$pkg 이미 설치됨: $installed"
       return 0
     fi
     log "$pkg 최신 ${ELASTIC_MAJOR} 설치"
-    apt_install_progress "$pkg ${ELASTIC_MAJOR}" "$pkg"
+    apt_install_progress "$pkg ${ELASTIC_MAJOR}" "$pkg" || die "$pkg APT 설치 실패"
+    verify_package_installed "$pkg"
   fi
 }
 
@@ -1592,6 +1668,7 @@ EOF_ES_MOUNT
   fi
   systemctl daemon-reload
 
+  ensure_clock_synchronized
   # 최초 부팅 시 Elastic의 자동 보안 설정/TLS 인증서 생성을 이용
   if [[ ! -f "$ES_CA" && ! -f /etc/elasticsearch/certs/http.p12 ]]; then
     log "Elasticsearch 최초 시작 - 자동 보안/TLS 생성"
@@ -1599,7 +1676,8 @@ EOF_ES_MOUNT
     systemctl start elasticsearch
     if ! wait_for_http_code "https://127.0.0.1:9200" "$ES_CA" '200|401'; then
       journalctl -u elasticsearch -n 120 --no-pager || true
-      die "Elasticsearch 최초 시작 확인 실패"
+      es_tls_diagnostics
+      die "Elasticsearch 최초 시작 확인 실패 — 서버 시간/TLS 유효기간과 서비스 로그 확인"
     fi
   else
     log "기존 Elasticsearch TLS 구성 감지"
@@ -1613,6 +1691,7 @@ EOF_ES_MOUNT
   # 보안이 켜져 있을 때 관리자 비밀번호 확보
   if istrue "$ES_SECURITY_ENABLED"; then
     [[ -f "$ES_CA" ]] || die "Elasticsearch CA 인증서를 찾을 수 없습니다: $ES_CA"
+    require_es_auth_transport
 
     # 사용자가 Wizard에서 지정한 목표 비밀번호는 운영 설정 재시작 뒤 복구 과정에서도 유지한다.
     DESIRED_ELASTIC_PASSWORD="$ELASTIC_PASSWORD"
@@ -1630,12 +1709,15 @@ EOF_ES_MOUNT
 
     if [[ -z "$CURRENT_PW" ]]; then
       log "elastic 관리자 비밀번호 재설정(자동 생성)"
-      RESET_OUT="$(/usr/share/elasticsearch/bin/elasticsearch-reset-password -u "$ELASTIC_USERNAME" -b -s 2>&1 || true)"
+      require_es_auth_transport
+      RESET_OUT="$(/usr/share/elasticsearch/bin/elasticsearch-reset-password -u "$ELASTIC_USERNAME" -b -s 2>&1)" || die "elastic 비밀번호 자동 재설정 명령 실패 (출력은 비밀번호 보호를 위해 생략)"
       # -s 모드는 보통 값만 출력. 형식이 달라도 마지막 비어있지 않은 줄을 사용.
       CURRENT_PW="$(printf '%s\n' "$RESET_OUT" | awk 'NF{line=$0} END{print line}' | sed -E 's/^New value: //')"
-      [[ -n "$CURRENT_PW" ]] || die "elastic 비밀번호 자동 재설정 실패: $RESET_OUT"
+      [[ -n "$CURRENT_PW" ]] || die "elastic 비밀번호 자동 재설정 결과가 비어 있습니다."
+      save_secret ELASTIC_PASSWORD "$CURRENT_PW"
+      unset RESET_OUT
       if ! es_auth_ok "$CURRENT_PW"; then
-        die "재설정된 elastic 비밀번호 인증 실패. 출력: $RESET_OUT"
+        die "재설정된 elastic 비밀번호 인증 실패 (HTTP 401). 비밀번호는 보호된 secrets.env에 저장했습니다."
       fi
     fi
 
@@ -1799,7 +1881,8 @@ EOF_HEAP
   if [[ -z "$LOGSTASH_ES_HOST" ]]; then LOGSTASH_ES_HOST="$ES_LOCAL_URL"; fi
   if ! wait_for_http_code "$ES_LOCAL_URL" "$ES_CA" '200|401'; then
     journalctl -u elasticsearch -n 160 --no-pager || true
-    die "Elasticsearch 시작 실패"
+    es_tls_diagnostics
+    die "Elasticsearch 시작 실패 — 서버 시간/TLS 유효기간과 서비스 로그 확인"
   fi
 
   # 보안 false면 URL 재정의 후 확인
@@ -1810,9 +1893,13 @@ EOF_HEAP
     warn "운영 설정 적용 직후 elastic 인증이 아직 준비되지 않았거나 기존 비밀번호가 유효하지 않습니다. 마지막 HTTP=${ES_AUTH_LAST_CODE:-unknown}"
     warn "보안 인덱스 복구 지연/재시작 타이밍에 대비해 elastic 비밀번호를 안전하게 다시 동기화합니다."
 
-    RESET_OUT="$(/usr/share/elasticsearch/bin/elasticsearch-reset-password -u "$ELASTIC_USERNAME" -b -s 2>&1 || true)"
+    require_es_auth_transport
+    [[ "${ES_AUTH_LAST_CODE:-}" == 401 ]] || die "elastic 인증 실패가 HTTP 401이 아닙니다. 비밀번호 재설정하지 않습니다."
+    RESET_OUT="$(/usr/share/elasticsearch/bin/elasticsearch-reset-password -u "$ELASTIC_USERNAME" -b -s 2>&1)" || die "운영 설정 후 elastic 비밀번호 복구 명령 실패 (출력 생략)"
     RECOVERY_PW="$(printf '%s\n' "$RESET_OUT" | awk 'NF{line=$0} END{print line}' | sed -E 's/^New value: //')"
-    [[ -n "$RECOVERY_PW" ]] || die "운영 설정 적용 후 elastic 비밀번호 복구 실패: $RESET_OUT"
+    [[ -n "$RECOVERY_PW" ]] || die "운영 설정 적용 후 elastic 비밀번호 복구 결과가 비어 있습니다."
+    save_secret ELASTIC_PASSWORD "$RECOVERY_PW"
+    unset RESET_OUT
 
     if ! wait_for_es_auth "$RECOVERY_PW" 90; then
       journalctl -u elasticsearch -n 160 --no-pager || true
@@ -2799,6 +2886,7 @@ if istrue "$START_SERVICES_AFTER_INSTALL"; then
   if istrue "$INSTALL_ELASTICSEARCH"; then
     if ! wait_for_http_code "$ES_LOCAL_URL" "$ES_CA" '200|401'; then
       journalctl -u elasticsearch -n 120 --no-pager || true
+      es_tls_diagnostics
       die "최종 Elasticsearch Health Check 실패"
     fi
   fi
@@ -3123,6 +3211,35 @@ if [[ -n "$POST_INSTALL_SCRIPT" ]]; then
   bash "$POST_INSTALL_SCRIPT"
 fi
 
+# ----------------------------- mandatory final verification -----------------------------
+log "최종 설치 성공 조건 검증 시작"
+for entry in "elasticsearch:$INSTALL_ELASTICSEARCH" "kibana:$INSTALL_KIBANA" "logstash:$INSTALL_LOGSTASH" "nginx:$INSTALL_NGINX" "$FTP_PACKAGE:$INSTALL_FTP_SERVER"; do
+  pkg="${entry%%:*}"; flag="${entry#*:}"
+  if istrue "$flag"; then verify_package_installed "$pkg"; fi
+done
+if istrue "$START_SERVICES_AFTER_INSTALL"; then
+  for entry in "elasticsearch:$INSTALL_ELASTICSEARCH" "kibana:$INSTALL_KIBANA" "logstash:$INSTALL_LOGSTASH" "nginx:$INSTALL_NGINX" "vsftpd:$INSTALL_FTP_SERVER"; do
+    svc="${entry%%:*}"; flag="${entry#*:}"
+    if istrue "$flag"; then
+      systemctl is-active --quiet "$svc" || die "최종 검증 실패: $svc 서비스가 active가 아닙니다."
+    fi
+  done
+  if istrue "$INSTALL_ELASTICSEARCH"; then
+    if istrue "$ES_SECURITY_ENABLED"; then
+      require_es_auth_transport
+      wait_for_es_auth "$ELASTIC_PASSWORD" 60 || die "최종 Elasticsearch 관리자 인증 실패 (HTTP=${ES_AUTH_LAST_CODE:-unknown})"
+    fi
+    es_info="$(es_curl GET /)" || die "최종 Elasticsearch API 조회 실패"
+    jq -e '.version.number | type == "string"' >/dev/null <<<"$es_info" || die "최종 Elasticsearch API 응답 검증 실패"
+    tpl_info="$(es_curl GET "/_index_template/$INDEX_TEMPLATE_NAME")" || die "최종 Index Template 조회 실패"
+    actual_mode="$(jq -r '.index_templates[0].index_template.template.settings // {} | .["index.mode"] // .index.mode // empty' <<<"$tpl_info")"
+    [[ "$actual_mode" == "$ES_INDEX_MODE" ]] || die "최종 DB 종류 불일치: 요청=$ES_INDEX_MODE 실제=${actual_mode:-미확인}"
+    log "최종 Elasticsearch API 및 DB 종류 확인: $actual_mode"
+  fi
+else
+  log "START_SERVICES_AFTER_INSTALL=false: 패키지 설치 검증 완료, 실행 상태 검증은 설정에 따라 생략"
+fi
+
 # ----------------------------- result -----------------------------
 overall_progress 100 "설치 구성 완료"
 server_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -3189,5 +3306,6 @@ if istrue "$LS_BEATS_ENABLED"; then echo " Logstash Beats Input   : ${server_ip}
 if istrue "$LS_HTTP_ENABLED"; then echo " Logstash HTTP Input    : ${server_ip}:${LS_HTTP_PORT}"; fi
 
 echo
-ELK_DONE=1
 ok_msg "ELK 설치가 모두 완료되었습니다. (로그: $INSTALL_LOG)"
+printf '%s\n' 'ELK_INSTALL_VERIFIED=1'
+ELK_DONE=1
