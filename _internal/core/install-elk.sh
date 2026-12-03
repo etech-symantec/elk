@@ -1383,10 +1383,122 @@ Acquire::https::Proxy "${APT_PROXY}";
 APTCONF
 fi
 
+# >>> ubuntu-component-security (start)
+# Baseline from Canonical USNs, reviewed 2026-12-03. Compare Debian versions
+# including epoch/revision; do not replace Ubuntu packages with upstream tarballs.
+# Scope: requested non-ELK package families only. No dist-upgrade or auto-reboot.
+SECURITY_COMPONENT_RESULT="미검증"
+security_component_packages() {
+  local phase="$1" action="$2" python_pkg curl_lib source_name pkg state version candidate source_version floor item listing
+  local -A floors=() scope=() targets=()
+  local -a required=() updates=()
+  case "${ID:-}:${VERSION_ID:-}" in
+    ubuntu:22.04)
+      python_pkg=python3.10; curl_lib=libcurl4
+      floors[jq]='1.6-2.1ubuntu3.3'                 # USN-9292-1
+      floors[rsync]='3.2.8-0ubuntu0.22.04.1'        # USN-9222-1
+      floors[xz-utils]='5.2.5-2ubuntu1.2'           # USN-8945-1
+      floors[curl]='7.81.0-1ubuntu1.30'             # USN-8932-1
+      floors[python3.10]='3.10.12-1~22.04.18'       # USN-8744-1
+      floors[util-linux]='2.37.2-4ubuntu3.6'        # USN-8702-1
+      floors[nginx]='1.18.0-6ubuntu14.24'           # USN-9182-1
+      ;;
+    ubuntu:24.04)
+      python_pkg=python3.12; curl_lib=libcurl4t64
+      floors[jq]='1.7.1-3ubuntu0.24.04.3'           # USN-9292-1
+      floors[rsync]='3.2.8-0ubuntu0.24.04.1'        # USN-9222-1
+      floors[xz-utils]='5.6.1+really5.4.5-1ubuntu0.4' # USN-8945-1
+      floors[curl]='8.5.0-2ubuntu10.16'             # USN-8932-1
+      floors[python3.12]='3.12.3-1ubuntu0.18'       # USN-9293-1
+      floors[util-linux]='2.39.3-9ubuntu6.6'        # USN-8702-1
+      floors[nginx]='1.24.0-2ubuntu7.21'            # USN-9182-1
+      ;;
+    *)
+      warn "구성품 CVE 기준은 Ubuntu 22.04/24.04 전용입니다. 현재 OS에서 패치 수준 검증을 보장하지 않습니다."
+      SECURITY_COMPONENT_RESULT="지원 OS 외 — CVE 기준 미검증"
+      return 0
+      ;;
+  esac
+  if [[ "$phase" == core || "$phase" == all ]]; then
+    for item in jq rsync xz-utils curl "$python_pkg" util-linux; do scope[$item]=1; done
+    required+=(jq libjq1 rsync xz-utils liblzma5 curl "$curl_lib" "$python_pkg" "$python_pkg-minimal" "lib$python_pkg-minimal" "lib$python_pkg-stdlib" util-linux mount libmount1 libblkid1)
+  fi
+  if [[ "$phase" == optional || "$phase" == all ]]; then
+    if istrue "$INSTALL_NGINX"; then scope[nginx]=1; required+=(nginx); fi
+    if istrue "$INSTALL_FTP_SERVER"; then scope[vsftpd]=1; required+=(vsftpd); fi
+  fi
+  (( ${#required[@]} > 0 )) || return 0
+  for pkg in "${required[@]}"; do targets[$pkg]=1; done
+  # Find all already-installed binaries of these source packages (multiarch,
+  # libcurl variants, Python stdlib, util-linux libraries, nginx modules, etc.).
+  listing="$(dpkg-query -W -f='${binary:Package}\t${source:Package}\t${Status}\n')" || die "구성품 패키지 목록 조회 실패"
+  while IFS=$'\t' read -r pkg source_name state; do
+    [[ -n "$pkg" && -n "$source_name" ]] || continue
+    [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]] || continue
+    [[ -n "${scope[$source_name]:-}" ]] || continue
+    # Avoid duplicate unqualified/architecture-qualified native package requests.
+    if [[ "$pkg" == *:* && "${pkg#*:}" == "$(dpkg --print-architecture)" && -n "${targets[${pkg%%:*}]:-}" ]]; then continue; fi
+    targets[$pkg]=1
+  done <<<"$listing"
+  log "[SECURITY] 구성품 보안 패치 ($phase/$action, Ubuntu $VERSION_ID)"
+  if [[ "$action" == patch ]]; then
+    for pkg in "${!targets[@]}"; do
+      version=""
+      state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+      if [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]]; then
+        version="$(dpkg-query -W -f='${Version}' "$pkg")" || die "설치 버전 조회 실패: $pkg"
+      fi
+      candidate="$(LC_ALL=C apt-cache policy "$pkg" | awk '/^[[:space:]]*Candidate:/ {print $2}')" || die "APT 후보 조회 실패: $pkg"
+      [[ -n "$candidate" && "$candidate" != '(none)' ]] || die "[SECURITY] $pkg APT 후보 없음. Ubuntu security/updates 저장소 또는 내부 미러를 확인하세요."
+      if [[ -z "$version" ]] || dpkg --compare-versions "$version" lt "$candidate"; then
+        updates+=("$pkg")
+        log "[SECURITY] 업데이트 대상: $pkg ${version:-미설치} -> $candidate"
+      elif dpkg --compare-versions "$version" gt "$candidate"; then
+        warn "[SECURITY] $pkg 설치 버전이 APT 후보보다 높습니다: $version > $candidate. 다운그레이드하지 않습니다."
+      fi
+    done
+    if (( ${#updates[@]} > 0 )); then
+      apt_install_progress "구성품 보안 패치 ($phase)" --no-remove "${updates[@]}" || die "구성품 보안 패치 실패 ($phase). APT 잠금/hold/저장소 오류 확인."
+    else
+      log "[SECURITY] 대상 패키지가 이미 APT 후보 버전 이상입니다."
+    fi
+    # Include dependencies newly installed by this APT transaction.
+    security_component_packages "$phase" verify
+    return 0
+  fi
+  for pkg in "${!targets[@]}"; do
+    state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+    [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]] || die "[SECURITY] $pkg 정상 설치 상태 아님: ${state:-미설치}"
+    version="$(dpkg-query -W -f='${Version}' "$pkg")" || die "설치 버전 조회 실패: $pkg"
+    source_name="$(dpkg-query -W -f='${source:Package}' "$pkg")" || die "소스 패키지 조회 실패: $pkg"
+    source_version="$(dpkg-query -W -f='${source:Version}' "$pkg")" || die "소스 버전 조회 실패: $pkg"
+    [[ -n "$source_name" && -n "$source_version" && -n "${scope[$source_name]:-}" ]] || die "[SECURITY] $pkg 소스 패키지 검증 실패: $source_name $source_version"
+    candidate="$(LC_ALL=C apt-cache policy "$pkg" | awk '/^[[:space:]]*Candidate:/ {print $2}')" || die "APT 후보 조회 실패: $pkg"
+    [[ -n "$candidate" && "$candidate" != '(none)' ]] || die "[SECURITY] $pkg APT 후보 없음"
+    dpkg --compare-versions "$version" ge "$candidate" || die "[SECURITY] $pkg 업데이트 미반영: 설치=$version 후보=$candidate (hold/미러/의존성 확인)"
+    if [[ "$source_name" == vsftpd ]]; then
+      warn "[SECURITY] vsftpd $version: 최신 APT 후보 확인. CVE-2026-119567/119568 Ubuntu 평가 중(2026-12-03 기준), 수정 버전 미확정. https://ubuntu.com/security/cves?package=vsftpd"
+      continue
+    fi
+    floor="${floors[$source_name]:-}"
+    [[ -n "$floor" ]] || die "[SECURITY] $pkg CVE 기준 없음: $source_name"
+    dpkg --compare-versions "$source_version" ge "$floor" || die "[SECURITY] $pkg 보안 패치 기준 미달: 설치=$version 소스=$source_version 최소=$floor. Ubuntu security/updates 미러 또는 hold/pinning을 확인하세요."
+    log "[SECURITY][PASS] $pkg=$version (소스=$source_version, 공지 최소=$floor)"
+  done
+  if [[ "$phase" == all ]]; then
+    SECURITY_COMPONENT_RESULT="지정 패키지 USN 기준 및 APT 후보 검증 통과 (2026-12-03 기준)"
+    if istrue "$INSTALL_FTP_SERVER"; then
+      SECURITY_COMPONENT_RESULT+=" / vsftpd 미확정 CVE 경고"
+    fi
+  fi
+}
+# <<< ubuntu-component-security (end)
+
 overall_progress 5 "Ubuntu 기본환경 및 필수 패키지 준비"
 log "필수 패키지 설치"
 apt_update_safe "Ubuntu/Elastic 저장소 패키지 목록 갱신" || die "APT 목록 갱신 실패"
-apt_install_progress "필수 패키지" ca-certificates curl wget gnupg apt-transport-https jq openssl rsync netcat-openbsd lsof unzip xz-utils zstd bzip2 coreutils util-linux logrotate cron python3
+apt_install_progress "필수 패키지" ca-certificates curl wget gnupg apt-transport-https jq openssl rsync netcat-openbsd lsof unzip xz-utils zstd bzip2 coreutils util-linux logrotate cron python3 || die "필수 패키지 설치 실패"
+security_component_packages core patch
 
 # ----------------------------- Elastic APT repo -----------------------------
 overall_progress 10 "Elastic ${ELASTIC_MAJOR} APT 저장소 구성"
@@ -1493,12 +1605,13 @@ install_pkg() {
 if istrue "$INSTALL_ELASTICSEARCH"; then overall_progress 15 "Elasticsearch 패키지 다운로드/설치"; install_pkg elasticsearch; fi
 if istrue "$INSTALL_KIBANA"; then overall_progress 28 "Kibana 패키지 다운로드/설치"; install_pkg kibana; fi
 if istrue "$INSTALL_LOGSTASH"; then overall_progress 38 "Logstash 패키지 다운로드/설치"; install_pkg logstash; fi
-if istrue "$INSTALL_NGINX"; then overall_progress 45 "Nginx 패키지 설치"; log "Nginx 설치"; apt_install_progress "Nginx" nginx; fi
+if istrue "$INSTALL_NGINX"; then overall_progress 45 "Nginx 패키지 설치"; log "Nginx 설치"; apt_install_progress "Nginx" nginx || die "Nginx 패키지 설치 실패"; fi
 if istrue "$INSTALL_FTP_SERVER"; then
   overall_progress 48 "FTP(vsftpd) 패키지 설치"
   log "FTP 서버 패키지 설치: $FTP_PACKAGE"
-  apt_install_progress "FTP 서버" "$FTP_PACKAGE"
+  apt_install_progress "FTP 서버" "$FTP_PACKAGE" || die "FTP 서버 패키지 설치 실패"
 fi
+security_component_packages optional patch
 
 # ----------------------------- FTP server -----------------------------
 overall_progress 50 "FTP 계정/경로 및 vsftpd 설정"
@@ -3213,6 +3326,7 @@ fi
 
 # ----------------------------- mandatory final verification -----------------------------
 log "최종 설치 성공 조건 검증 시작"
+security_component_packages all verify
 for entry in "elasticsearch:$INSTALL_ELASTICSEARCH" "kibana:$INSTALL_KIBANA" "logstash:$INSTALL_LOGSTASH" "nginx:$INSTALL_NGINX" "$FTP_PACKAGE:$INSTALL_FTP_SERVER"; do
   pkg="${entry%%:*}"; flag="${entry#*:}"
   if istrue "$flag"; then verify_package_installed "$pkg"; fi
@@ -3262,6 +3376,7 @@ cat <<RESULT
  Kibana URL            : $(istrue "$INSTALL_NGINX" && echo "https://${server_ip}:${NGINX_HTTPS_PORT}" || echo "http://${server_ip}:${KIBANA_SERVER_PORT}")
  Index Mode            : ${INDEX_MODE}
  DB Storage Mode       : ${ES_INDEX_MODE}
+ Component CVE check   : ${SECURITY_COMPONENT_RESULT}
  Index Prefix          : ${INDEX_PREFIX}
  Index Template        : ${INDEX_TEMPLATE_NAME}
  Index Patterns        : ${INDEX_TEMPLATE_PATTERNS}

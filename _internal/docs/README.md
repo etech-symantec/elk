@@ -500,3 +500,8 @@ Elasticsearch 운영 설정 재시작 후 HTTP 리스너가 먼저 열리고 Sec
 
 Config Wizard 상단의 **기존 SH 불러오기**를 선택하면 이전에 생성한 `elk-oneclick-install*.sh`에서 내장 `elk.env`와 Ubuntu 원격 배포 설정을 복원할 수 있습니다. 불러온 뒤 필요한 값만 수정하여 v2.9.3 SH로 다시 저장하세요.
 
+
+
+## Ubuntu 구성품 보안 패치 (2026-12-03 기준)
+
+신규 설치 및 전체 구성 재적용 시 Ubuntu 22.04/24.04에서 jq, rsync, xz-utils, curl, Python 기본 런타임, util-linux 및 해당 소스 패키지에서 설치된 라이브러리를 APT 후보까지 업데이트하고, nginx/vsftpd는 설치 대상으로 선택했을 때 동일하게 확인합니다. Ubuntu 공식 공지 USN-9292-1, USN-9222-1, USN-8945-1, USN-8932-1, USN-8744-1, USN-9293-1, USN-8702-1, USN-9182-1의 최소 수정 버전을 dpkg 버전 비교로 검증합니다. 미러/hold/pinning으로 기준에 미달하면 설치를 실패 처리합니다. vsftpd CVE-2026-119567 및 CVE-2026-119568은 Ubuntu 평가 중으로 수정 버전이 확정되지 않아 APT 후보 확인 후 경고합니다. OS 전체 업그레이드, 임의 upstream 패키지 교체, 강제 다운그레이드, 자동 재부팅은 하지 않습니다. 이 검사는 모든 CVE에 대한 보증이 아니며 APT 저장소와 공지 기준일에 의존합니다. 로그: /var/log/elk-auto-install.log (`[SECURITY]`).
