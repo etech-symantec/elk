@@ -1384,13 +1384,17 @@ APTCONF
 fi
 
 # >>> ubuntu-component-security (start)
-# Baseline from Canonical USNs, reviewed 2026-12-03. Compare Debian versions
-# including epoch/revision; do not replace Ubuntu packages with upstream tarballs.
-# Scope: requested non-ELK package families only. No dist-upgrade or auto-reboot.
+# Canonical USN baseline carried forward from v2.10.32 (2026-12-03).
+# Best effort: vulnerable or unverified packages must not block ELK installation.
+# Only actual required package/service installation failures remain fatal.
 SECURITY_COMPONENT_RESULT="미검증"
+SECURITY_COMPONENT_FILE=/etc/elk-auto/component-security.tsv
+SECURITY_COMPONENT_PATCH_ERRORS=0
+
 security_component_packages() {
   local phase="$1" action="$2" python_pkg curl_lib source_name pkg state version candidate source_version floor item listing
-  local -A floors=() scope=() targets=()
+  local advisory detail severity tmp="" saved=0 warning_count=0 checked_count=0 arch report_error=0 result
+  local -A floors=() scope=() targets=() advisories=()
   local -a required=() updates=()
   case "${ID:-}:${VERSION_ID:-}" in
     ubuntu:22.04)
@@ -1414,11 +1418,29 @@ security_component_packages() {
       floors[nginx]='1.24.0-2ubuntu7.21'            # USN-9182-1
       ;;
     *)
-      warn "구성품 CVE 기준은 Ubuntu 22.04/24.04 전용입니다. 현재 OS에서 패치 수준 검증을 보장하지 않습니다."
+      warn "[SECURITY] Ubuntu 22.04/24.04 외 OS: 구성품 CVE 기준 미검증. ELK 설치는 계속합니다."
       SECURITY_COMPONENT_RESULT="지원 OS 외 — CVE 기준 미검증"
+      if [[ "$phase" == all ]]; then
+        if mkdir -p /etc/elk-auto && tmp="$(mktemp /etc/elk-auto/.component-security.XXXXXX)" && \
+           printf '# component-security-v1\t2026-12-03\t%s\tunsupported\n' "${ID:-unknown}:${VERSION_ID:-unknown}" >"$tmp" && \
+           chmod 600 "$tmp" && mv -f -- "$tmp" "$SECURITY_COMPONENT_FILE"; then :
+        else
+          warn "[SECURITY] 미검증 상태 저장 실패"
+          [[ -z "$tmp" ]] || rm -f -- "$tmp" || true
+        fi
+      fi
       return 0
       ;;
   esac
+  advisories[jq]=USN-9292-1
+  advisories[rsync]=USN-9222-1
+  advisories[xz-utils]=USN-8945-1
+  advisories[curl]=USN-8932-1
+  advisories[python3.10]=USN-8744-1
+  advisories[python3.12]=USN-9293-1
+  advisories[util-linux]=USN-8702-1
+  advisories[nginx]=USN-9182-1
+  advisories[vsftpd]=CVE-2026-119567,CVE-2026-119568
   if [[ "$phase" == core || "$phase" == all ]]; then
     for item in jq rsync xz-utils curl "$python_pkg" util-linux; do scope[$item]=1; done
     required+=(jq libjq1 rsync xz-utils liblzma5 curl "$curl_lib" "$python_pkg" "$python_pkg-minimal" "lib$python_pkg-minimal" "lib$python_pkg-stdlib" util-linux mount libmount1 libblkid1)
@@ -1429,27 +1451,37 @@ security_component_packages() {
   fi
   (( ${#required[@]} > 0 )) || return 0
   for pkg in "${required[@]}"; do targets[$pkg]=1; done
-  # Find all already-installed binaries of these source packages (multiarch,
-  # libcurl variants, Python stdlib, util-linux libraries, nginx modules, etc.).
-  listing="$(dpkg-query -W -f='${binary:Package}\t${source:Package}\t${Status}\n')" || die "구성품 패키지 목록 조회 실패"
+  arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  if ! listing="$(dpkg-query -W -f='${binary:Package}\t${source:Package}\t${Status}\n')"; then
+    warn "[SECURITY] 설치된 하위 패키지 목록 조회 실패. 확인 가능한 패키지만 검사합니다."
+    listing=""; report_error=1
+  fi
   while IFS=$'\t' read -r pkg source_name state; do
     [[ -n "$pkg" && -n "$source_name" ]] || continue
     [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]] || continue
     [[ -n "${scope[$source_name]:-}" ]] || continue
-    # Avoid duplicate unqualified/architecture-qualified native package requests.
-    if [[ "$pkg" == *:* && "${pkg#*:}" == "$(dpkg --print-architecture)" && -n "${targets[${pkg%%:*}]:-}" ]]; then continue; fi
+    if [[ "$pkg" == *:* && "${pkg#*:}" == "$arch" && -n "${targets[${pkg%%:*}]:-}" ]]; then continue; fi
     targets[$pkg]=1
   done <<<"$listing"
   log "[SECURITY] 구성품 보안 패치 ($phase/$action, Ubuntu $VERSION_ID)"
   if [[ "$action" == patch ]]; then
     for pkg in "${!targets[@]}"; do
-      version=""
       state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+      version=""
       if [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]]; then
-        version="$(dpkg-query -W -f='${Version}' "$pkg")" || die "설치 버전 조회 실패: $pkg"
+        version="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
       fi
-      candidate="$(LC_ALL=C apt-cache policy "$pkg" | awk '/^[[:space:]]*Candidate:/ {print $2}')" || die "APT 후보 조회 실패: $pkg"
-      [[ -n "$candidate" && "$candidate" != '(none)' ]] || die "[SECURITY] $pkg APT 후보 없음. Ubuntu security/updates 저장소 또는 내부 미러를 확인하세요."
+      candidate="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ {print $2}' || true)"
+      if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
+        warn "[SECURITY] $pkg APT 후보 없음 — 추후 저장소 확인. 설치는 계속합니다."
+        continue
+      fi
+      if [[ "$state" == 'hold ok installed' ]]; then
+        if [[ -z "$version" ]] || dpkg --compare-versions "$version" lt "$candidate"; then
+          warn "[SECURITY] $pkg hold 상태 — 자동 해제하지 않습니다. 설치=$version 후보=$candidate"
+        fi
+        continue
+      fi
       if [[ -z "$version" ]] || dpkg --compare-versions "$version" lt "$candidate"; then
         updates+=("$pkg")
         log "[SECURITY] 업데이트 대상: $pkg ${version:-미설치} -> $candidate"
@@ -1458,39 +1490,91 @@ security_component_packages() {
       fi
     done
     if (( ${#updates[@]} > 0 )); then
-      apt_install_progress "구성품 보안 패치 ($phase)" --no-remove "${updates[@]}" || die "구성품 보안 패치 실패 ($phase). APT 잠금/hold/저장소 오류 확인."
+      if ! apt_install_progress "구성품 보안 패치 ($phase)" --no-remove "${updates[@]}"; then
+        SECURITY_COMPONENT_PATCH_ERRORS=$((SECURITY_COMPONENT_PATCH_ERRORS+1))
+        warn "[SECURITY] 구성품 추가 보안 업데이트 실패 ($phase). 패키지 상태를 다시 확인하고 ELK 설치를 계속합니다. APT 잠금/hold/저장소/의존성을 추후 점검하세요."
+      fi
     else
-      log "[SECURITY] 대상 패키지가 이미 APT 후보 버전 이상입니다."
+      log "[SECURITY] 적용 가능한 추가 업데이트 없음"
     fi
-    # Include dependencies newly installed by this APT transaction.
     security_component_packages "$phase" verify
     return 0
   fi
-  for pkg in "${!targets[@]}"; do
-    state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
-    [[ "$state" =~ ^(install|hold)\ ok\ installed$ ]] || die "[SECURITY] $pkg 정상 설치 상태 아님: ${state:-미설치}"
-    version="$(dpkg-query -W -f='${Version}' "$pkg")" || die "설치 버전 조회 실패: $pkg"
-    source_name="$(dpkg-query -W -f='${source:Package}' "$pkg")" || die "소스 패키지 조회 실패: $pkg"
-    source_version="$(dpkg-query -W -f='${source:Version}' "$pkg")" || die "소스 버전 조회 실패: $pkg"
-    [[ -n "$source_name" && -n "$source_version" && -n "${scope[$source_name]:-}" ]] || die "[SECURITY] $pkg 소스 패키지 검증 실패: $source_name $source_version"
-    candidate="$(LC_ALL=C apt-cache policy "$pkg" | awk '/^[[:space:]]*Candidate:/ {print $2}')" || die "APT 후보 조회 실패: $pkg"
-    [[ -n "$candidate" && "$candidate" != '(none)' ]] || die "[SECURITY] $pkg APT 후보 없음"
-    dpkg --compare-versions "$version" ge "$candidate" || die "[SECURITY] $pkg 업데이트 미반영: 설치=$version 후보=$candidate (hold/미러/의존성 확인)"
-    if [[ "$source_name" == vsftpd ]]; then
-      warn "[SECURITY] vsftpd $version: 최신 APT 후보 확인. CVE-2026-119567/119568 Ubuntu 평가 중(2026-12-03 기준), 수정 버전 미확정. https://ubuntu.com/security/cves?package=vsftpd"
-      continue
-    fi
-    floor="${floors[$source_name]:-}"
-    [[ -n "$floor" ]] || die "[SECURITY] $pkg CVE 기준 없음: $source_name"
-    dpkg --compare-versions "$source_version" ge "$floor" || die "[SECURITY] $pkg 보안 패치 기준 미달: 설치=$version 소스=$source_version 최소=$floor. Ubuntu security/updates 미러 또는 hold/pinning을 확인하세요."
-    log "[SECURITY][PASS] $pkg=$version (소스=$source_version, 공지 최소=$floor)"
-  done
   if [[ "$phase" == all ]]; then
-    SECURITY_COMPONENT_RESULT="지정 패키지 USN 기준 및 APT 후보 검증 통과 (2026-12-03 기준)"
-    if istrue "$INSTALL_FTP_SERVER"; then
-      SECURITY_COMPONENT_RESULT+=" / vsftpd 미확정 CVE 경고"
+    if mkdir -p /etc/elk-auto && tmp="$(mktemp /etc/elk-auto/.component-security.XXXXXX)" && \
+       printf '# component-security-v1\t2026-12-03\tubuntu:%s\t%s\n' "$VERSION_ID" "$report_error" >"$tmp"; then
+      saved=1
+    else
+      warn "[SECURITY] 구성품 점검 내역 파일 생성 실패 — 설치는 계속합니다."
+      [[ -z "$tmp" ]] || rm -f -- "$tmp" || true
+      tmp=""
     fi
   fi
+  for pkg in "${!targets[@]}"; do
+    state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+    version="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
+    source_name="$(dpkg-query -W -f='${source:Package}' "$pkg" 2>/dev/null || true)"
+    source_version="$(dpkg-query -W -f='${source:Version}' "$pkg" 2>/dev/null || true)"
+    candidate="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ {print $2}' || true)"
+    floor="-"; advisory="-"; severity=ok; detail="공지 기준 충족"
+    if [[ -n "$source_name" ]]; then
+      floor="${floors[$source_name]:--}"; advisory="${advisories[$source_name]:--}"
+    fi
+    # Only known source versions are compared; no assertion of safety for unknown builds.
+    if [[ ! "$state" =~ ^(install|hold)\ ok\ installed$ || -z "$version" ]]; then
+      severity=unknown; detail="정상 설치 상태 확인 불가"
+    elif [[ -z "$source_name" || -z "$source_version" || -z "${scope[$source_name]:-}" ]]; then
+      severity=unknown; detail="소스 패키지/버전 확인 불가"
+    elif [[ "$source_name" == vsftpd ]]; then
+      severity=pending; detail="Ubuntu CVE 평가 중 (2026-12-03 기준), 수정 버전 미확정"
+    elif [[ "$floor" == "-" ]]; then
+      severity=unknown; detail="공지 수정 버전 기준 없음"
+    elif ! dpkg --compare-versions "$source_version" ge "$floor"; then
+      severity=vulnerable; detail="공지 수정 버전 미달"
+    fi
+    if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
+      [[ "$severity" != ok ]] || severity=unknown
+      detail+="; APT 후보 없음"
+      candidate="-"
+    elif [[ -n "$version" ]] && dpkg --compare-versions "$version" lt "$candidate"; then
+      [[ "$severity" != ok ]] || severity=update
+      detail+="; APT 업데이트 미적용"
+    elif [[ -n "$version" ]] && dpkg --compare-versions "$version" gt "$candidate"; then
+      [[ "$severity" != ok ]] || severity=unknown
+      detail+="; APT 후보보다 높은 설치본 — 출처 확인 필요"
+    fi
+    if [[ "$severity" == ok ]]; then
+      checked_count=$((checked_count+1))
+      log "[SECURITY][PASS] $pkg=$version (소스=$source_version, 공지 최소=$floor, $advisory)"
+    else
+      warning_count=$((warning_count+1))
+      warn "[SECURITY][$severity] $pkg: $detail | 설치=${version:-미확인} | 후보=$candidate | 수정 기준=$floor | $advisory — 설치는 계속합니다."
+    fi
+    if (( saved )); then
+      if ! printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pkg" "${source_name:--}" "${source_version:--}" "$floor" "$advisory" "${version:--}" "$candidate" "$severity" "$detail" >>"$tmp"; then
+        saved=0
+        warn "[SECURITY] 점검 내역 파일 쓰기 실패"
+      fi
+    fi
+  done
+  if [[ "$phase" == all ]]; then
+    result="공지 기준 충족 $checked_count개 / 취약·미확인·업데이트 필요 $warning_count개 (2026-12-03 기준)"
+    if (( report_error )); then result+=" / 하위 패키지 목록 일부 미확인"; fi
+    if (( SECURITY_COMPONENT_PATCH_ERRORS )); then result+=" / 추가 APT 패치 실패 $SECURITY_COMPONENT_PATCH_ERRORS회"; fi
+    if (( saved )) && chmod 600 "$tmp" && mv -f -- "$tmp" "$SECURITY_COMPONENT_FILE"; then
+      log "[SECURITY] 상세 점검 내역: $SECURITY_COMPONENT_FILE"
+    else
+      [[ -z "$tmp" ]] || rm -f -- "$tmp" || true
+      result+=" / 점검 내역 저장 실패 (설치 로그 확인)"
+      warn "[SECURITY] 상세 점검 내역 저장 실패 — 이전 리포트 파일을 최신 결과로 간주하지 마세요."
+    fi
+    SECURITY_COMPONENT_RESULT="$result"
+    log "[SECURITY] 최종 결과: $SECURITY_COMPONENT_RESULT"
+    if (( warning_count || report_error || SECURITY_COMPONENT_PATCH_ERRORS || !saved )); then
+      warn "[SECURITY] ELK 설치 성공 여부와 별개로 후속 보안 조치가 필요합니다. sudo elk-report --only os --no-html"
+    fi
+  fi
+  return 0
 }
 # <<< ubuntu-component-security (end)
 
@@ -3377,6 +3461,8 @@ cat <<RESULT
  Index Mode            : ${INDEX_MODE}
  DB Storage Mode       : ${ES_INDEX_MODE}
  Component CVE check   : ${SECURITY_COMPONENT_RESULT}
+ Component CVE report  : ${SECURITY_COMPONENT_FILE}
+                       : sudo elk-report --only os --no-html
  Index Prefix          : ${INDEX_PREFIX}
  Index Template        : ${INDEX_TEMPLATE_NAME}
  Index Patterns        : ${INDEX_TEMPLATE_PATTERNS}
@@ -3421,6 +3507,12 @@ if istrue "$LS_BEATS_ENABLED"; then echo " Logstash Beats Input   : ${server_ip}
 if istrue "$LS_HTTP_ENABLED"; then echo " Logstash HTTP Input    : ${server_ip}:${LS_HTTP_PORT}"; fi
 
 echo
+# Refresh the full HTML report only after the component snapshot has been written.
+if istrue "$ELK_REPORT_WEB_ENABLED" && [[ -x /usr/local/sbin/elk-report ]]; then
+  _security_report_rc=0
+  timeout 180 /usr/local/sbin/elk-report --no-color >/dev/null 2>&1 || _security_report_rc=$?
+  if (( _security_report_rc > 2 )); then warn "점검 리포트 자동 갱신 실패 — 웹에서 새로고침하거나 sudo elk-report를 실행하세요."; fi
+fi
 ok_msg "ELK 설치가 모두 완료되었습니다. (로그: $INSTALL_LOG)"
 printf '%s\n' 'ELK_INSTALL_VERIFIED=1'
 ELK_DONE=1

@@ -41,7 +41,7 @@ list_sections() {
   ingest  처리 스크립트(cron·로그) · 처리 대기 파일 · Logstash 이벤트
   cfg     OneClick 설치 구성 일치 여부 (패키지 · 설정 · 도구 · cron · sysctl)
   cert    인증서 만료일 (Elasticsearch CA · Nginx)
-  os      업데이트 · 실패한 서비스 · OOM · 프로세스 종료 이력
+  os      업데이트 · 구성품 CVE/패치 · 실패한 서비스 · OOM · 프로세스 종료 이력
   event   Ubuntu + ELK Warning 이상 이벤트 로그 (최근 30일 · 시간순)
 EOF
 }
@@ -949,6 +949,53 @@ fi
 # ---------------------------------------------------------------- os
 if want os; then
   section "OS 업데이트·장애"
+  # The install-time snapshot contains data only; never source it as shell.
+  _cve_file=/etc/elk-auto/component-security.tsv
+  group "설치 구성품 보안 패치" "Ubuntu 공식 공지 기준 · 현재 설치 버전 재확인"
+  if [[ ! -r "$_cve_file" ]]; then
+    row info "구성품 CVE 점검" "설치 시점 기록 없음 또는 권한 부족. 최신 One-click Installer로 설치/전체 구성 재적용 후 확인하세요."
+  else
+    IFS=$'\t' read -r _cve_header _cve_date _cve_os _cve_scan <"$_cve_file" || true
+    _cve_current_os="$(. /etc/os-release 2>/dev/null; printf '%s:%s' "${ID:-unknown}" "${VERSION_ID:-unknown}")"
+    if [[ "${_cve_header:-}" != '# component-security-v1' || "${_cve_os:-}" != "$_cve_current_os" || "${_cve_scan:-}" == unsupported ]]; then
+      row warn "구성품 CVE 점검" "기록 형식/OS가 일치하지 않거나 지원 OS 외입니다. 최신 설치기로 다시 점검하세요."
+    else
+      row info "구성품 CVE 기준일" "$_cve_date (전체 CVE 보증 아님; APT 후보는 현재 로컬 목록 기준)"
+      [[ "${_cve_scan:-}" == 0 ]] || row warn "구성품 의존 패키지" "설치 당시 목록 일부 조회 실패 — 추가 확인 필요"
+      _cve_n=0
+      while IFS=$'\t' read -r _p _src _sv _min _adv _old _oldcand _oldstatus _detail; do
+        [[ "$_p" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ && -n "$_min" ]] || continue
+        _cve_n=$((_cve_n+1))
+        _current="$(dpkg-query -W -f='${Status}\t${source:Package}\t${source:Version}\t${Version}' "$_p" 2>/dev/null || true)"
+        IFS=$'\t' read -r _state _now_src _now_sv _now_ver <<<"$_current"
+        _now_candidate="$(LC_ALL=C apt-cache policy "$_p" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ {print $2}' || true)"
+        _cve_st=ok
+        _cve_msg="현재=${_now_ver:-미확인} · 후보=${_now_candidate:-미확인} · 수정 기준=$_min · $_adv"
+        if [[ ! "${_state:-}" =~ ^(install|hold)\ ok\ installed$ || -z "${_now_ver:-}" || "${_now_src:-}" != "$_src" || -z "${_now_sv:-}" ]]; then
+          _cve_st=warn; _cve_msg="설치/소스 버전 확인 필요 · $_cve_msg"
+        elif [[ "$_src" == vsftpd ]]; then
+          _cve_st=warn; _cve_msg="CVE 평가 중 (기준일 $_cve_date) · $_cve_msg"
+        elif [[ "$_min" == "-" ]]; then
+          _cve_st=warn; _cve_msg="수정 버전 기준 없음 · $_cve_msg"
+        elif ! dpkg --compare-versions "$_now_sv" ge "$_min"; then
+          _cve_st=warn; _cve_msg="취약 버전/공지 수정 기준 미달 · $_cve_msg"
+        else
+          _cve_msg="공지 수정 기준 충족 · $_cve_msg"
+        fi
+        if [[ -z "$_now_candidate" || "$_now_candidate" == '(none)' ]]; then
+          _cve_st=warn; _cve_msg+=" · APT 후보 확인 필요"
+        elif [[ -n "${_now_ver:-}" ]] && dpkg --compare-versions "$_now_ver" lt "$_now_candidate"; then
+          _cve_st=warn; _cve_msg+=" · 업데이트 가능: sudo apt-get install --only-upgrade $_p"
+        elif [[ -n "${_now_ver:-}" ]] && dpkg --compare-versions "$_now_ver" gt "$_now_candidate"; then
+          _cve_st=warn; _cve_msg+=" · APT 후보보다 높은 설치본: 출처 확인 필요"
+        fi
+        if [[ "${_state:-}" == 'hold ok installed' && "$_cve_st" == warn ]]; then _cve_msg+=" · hold 상태"; fi
+        row "$_cve_st" "구성품 CVE ($_p)" "$_cve_msg"
+      done <"$_cve_file"
+      (( _cve_n > 0 )) || row warn "구성품 CVE 점검" "기록된 패키지 없음 — 설치 로그 확인"
+      sub "후속 조치: sudo apt-get update 후 표시된 패키지 업데이트 → sudo elk-report --only os --no-html. USN: https://ubuntu.com/security/notices/ · CVE: https://ubuntu.com/security/cves"
+    fi
+  fi
   up="$(apt list --upgradable 2>/dev/null | tail -n +2 | grep -c . || true)"; sec="$(apt list --upgradable 2>/dev/null | grep -ci security || true)"
   if [[ "$up" =~ ^[0-9]+$ ]]; then if (( sec > 0 )); then row warn "대기 중인 업데이트" "${up}개 (보안 ${sec}개) — sudo apt-get upgrade"; elif (( up > 0 )); then row info "대기 중인 업데이트" "${up}개 (보안 업데이트 없음)"; else row ok "대기 중인 업데이트" "없음"; fi; fi
   fl="$(systemctl --failed --no-legend --plain 2>/dev/null | grep -c . || true)"
@@ -1332,6 +1379,7 @@ function meaningFor(label,section){
   [/점검 웹 서비스/,'브라우저에서 ELK 점검 리포트를 조회·갱신하는 웹 서비스 상태입니다.'],
   [/패키지 /,'설치 설정에 따라 필요한 패키지가 실제 서버에 설치되어 있는지 확인합니다.'],
   [/인증서 /,'TLS 인증서 만료까지 남은 기간입니다. 만료되면 서비스 연결이 실패할 수 있습니다.'],
+  [/구성품 CVE/,'설치 당시 Ubuntu 공지의 수정 버전 기준과 현재 dpkg 소스 버전·APT 후보를 다시 비교합니다. 미해결 취약점이나 미확인 항목은 추후 조치가 필요합니다.'],
   [/대기 중인 업데이트/,'Ubuntu에 아직 적용되지 않은 패키지·보안 업데이트 수입니다.'],
   [/실패한 서비스/,'systemd에서 실패 상태로 남아 있는 서비스 수입니다.'],
   [/OOM 기록/,'최근 메모리 부족으로 커널이 프로세스를 강제 종료한 기록이 있는지 확인합니다.'],
